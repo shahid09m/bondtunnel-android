@@ -37,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var speedBtn: Button
     private lateinit var status: TextView
     private lateinit var speedView: TextView
+    private lateinit var events: TextView
 
     private val ui = Handler(Looper.getMainLooper())
     private var lastStats: List<LinkStat>? = null
@@ -143,6 +144,12 @@ class MainActivity : Activity() {
         speedView.textSize = 13f
         root.addView(speedView)
 
+        events = TextView(this)
+        events.typeface = Typeface.MONOSPACE
+        events.textSize = 11f
+        events.setPadding(0, dp(12), 0, dp(4))
+        root.addView(events)
+
         val help = label(
             "How to use it:\n" +
                     "1. Run the BondTunnel server on your VPS.\n" +
@@ -188,6 +195,7 @@ class MainActivity : Activity() {
             .putExtra(BondService.EXTRA_KEY, k)
             .putExtra(BondService.EXTRA_MODE, mode)
             .putExtra(BondService.EXTRA_PROXY_PORT, pp)
+        EventLog.clear()
         startForegroundService(i)
         status.text = "Starting..."
     }
@@ -204,6 +212,7 @@ class MainActivity : Activity() {
             lastStats = null
             val err = BondState.lastError
             status.text = if (err != null) "Stopped. Last error: $err" else "Stopped."
+            showEvents()
             return
         }
         toggle.text = "Stop"
@@ -223,10 +232,20 @@ class MainActivity : Activity() {
             }
             val rtt = if (s.rttMs < 0) "  -  " else String.format(Locale.US, "%.0fms", s.rttMs)
             sb.append(String.format(Locale.US, "%-7s %-10s up %6.0f KB/s  down %6.0f KB/s  rtt %s\n", s.name, state, up, down, rtt))
+            val age = if (s.rxAgeSec < 0) "never" else String.format(Locale.US, "%.0fs ago", s.rxAgeSec)
+            sb.append(String.format(Locale.US, "        sent %.0f KB, received %.0f KB, last reply %s\n",
+                s.bytesTx / 1024.0, s.bytesRx / 1024.0, age))
+            if (s.sendErrors > 0) sb.append("        send errors: ${s.sendErrors} (${s.lastError})\n")
         }
         status.text = sb.toString()
         lastStats = stats
         lastTime = now
+        showEvents()
+    }
+
+    private fun showEvents() {
+        val lines = EventLog.snapshot(14)
+        events.text = if (lines.isEmpty()) "" else "Events:\n" + lines.joinToString("\n")
     }
 
     // ---------------- speed test ----------------

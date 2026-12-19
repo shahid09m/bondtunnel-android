@@ -21,7 +21,7 @@ object Wire {
     const val PING = 3
     const val PONG = 4
     const val MAX_WINDOW = 2048
-    const val MAX_CWND = 512.0
+    const val MAX_CWND = 2048.0
     const val DEAD_AFTER = 2.0
     const val PING_EVERY = 0.5
     const val TICK_MS = 20L
@@ -54,8 +54,12 @@ class Link(val idx: Int, val name: String) {
     var lastPing = 0.0
     @Volatile var srtt = Double.NaN
     var rttvar = 0.0
+    @Volatile var minRtt = Double.NaN      // windowed minimum RTT (~ propagation delay)
+    var minRttT = 0.0
     @Volatile var bytesTx = 0L
     @Volatile var bytesRx = 0L
+    @Volatile var sendErrors = 0L
+    @Volatile var lastError: String? = null
 
     fun hasPeer() = sender != null
 
@@ -66,7 +70,14 @@ class Link(val idx: Int, val name: String) {
         bytesTx += sealed.size
     }
 
-    fun rttSample(r: Double) {
+    /** Estimated queueing delay: smoothed RTT above the minimum. */
+    fun qdelay(): Double = if (srtt.isNaN() || minRtt.isNaN()) 0.0 else max(0.0, srtt - minRtt)
+
+    fun rttSample(r: Double, now: Double = Wire.now()) {
+        if (minRtt.isNaN() || r <= minRtt || now - minRttT > 10.0) {
+            minRtt = r
+            minRttT = now
+        }
         if (srtt.isNaN()) {
             srtt = r
             rttvar = r / 2
@@ -79,12 +90,23 @@ class Link(val idx: Int, val name: String) {
     fun rto(): Double = if (srtt.isNaN()) 0.6 else min(3.0, max(0.2, srtt + 4 * rttvar))
 }
 
-/** Per-session, per-link congestion state (AIMD). */
+class Sent(val seq: Long, val t: Double)
+
+/**
+ * Per-session, per-link congestion state. Delay-based window: it grows while the link's queue
+ * is short and backs off when the queue builds. Isolated loss on an uncongested link (typical
+ * for radio links) does NOT shrink the window; it is just retransmitted quickly (RACK).
+ */
 class PathState(val link: Link) {
     var cwnd = 10.0
-    var ssthresh = 1e9
+    var slow = true
     val inflight = HashSet<Long>()
     var lastCut = 0.0
+    val order = ArrayDeque<Sent>()   // (seq, send time) in send order on this link
+    var rack = 0.0                   // send time of the newest packet acked on this link
+    var ackedW = 0
+    var lostW = 0
+    var wStart = 0.0
 }
 
 class Out(val seq: Long, val data: ByteArray) {
@@ -193,6 +215,7 @@ class Session(
             for (p in targets) {
                 cur.paths.add(p.link.idx)
                 p.inflight.add(cur.seq)
+                p.order.add(Sent(cur.seq, now))
                 p.link.send(pkt)
             }
         }
@@ -208,12 +231,7 @@ class Session(
                 for (i in o.paths.toList()) {
                     val p = paths[i]
                     p.inflight.remove(seq)
-                    val srtt = if (p.link.srtt.isNaN()) 0.3 else p.link.srtt
-                    if (now - p.lastCut > srtt) {          // one cut per RTT
-                        p.ssthresh = max(2.0, p.cwnd / 2)
-                        p.cwnd = p.ssthresh
-                        p.lastCut = now
-                    }
+                    onLoss(p, 1, now, true)
                 }
                 o.paths.clear()
                 if (!o.inRetx) {
@@ -222,6 +240,7 @@ class Session(
                 }
             }
         }
+        for (p in paths) windowCheck(p, now)
         pump()
         updateSpace()
     }
@@ -238,12 +257,17 @@ class Session(
             }
         }
         p.inflight.clear()
-        p.cwnd = 2.0
+        p.order.clear()
+        p.rack = 0.0
+        p.cwnd = 4.0
+        p.slow = true
         pump()
     }
 
     fun linkUp(idx: Int) {
-        paths[idx].cwnd = 2.0
+        val p = paths[idx]
+        p.cwnd = 4.0
+        p.slow = true
         pump()
     }
 
@@ -274,7 +298,7 @@ class Session(
         val link = mux.links[idx]
         val o = unacked[echo]
         if (o != null && o.retries == 0 && o.paths.contains(idx)) {
-            link.rttSample(now - o.sent)       // Karn: only sample first transmissions
+            link.rttSample(now - o.sent, now)  // Karn: only sample first transmissions
         }
         val cum = min(cumIn, nextSeq)
         val newly = ArrayList<Long>()
@@ -287,23 +311,109 @@ class Session(
         val bb = ByteBuffer.wrap(payload)
         while (bb.remaining() >= 4) newly.add(bb.getInt().toLong() and 0xFFFFFFFFL)
         newly.add(echo)
-        for (seq in newly) ackOne(seq)
+        for (seq in newly) ackOne(seq, now)
+        for (p in paths) if (!p.order.isEmpty()) rackScan(p, now)
         pump()
         updateSpace()
     }
 
-    private fun ackOne(seq: Long) {
+    private fun ackOne(seq: Long, now: Double) {
         val o = unacked.remove(seq) ?: return
         for (i in o.paths) {
             val p = paths[i]
             p.inflight.remove(seq)
-            p.cwnd = if (p.cwnd < p.ssthresh) min(Wire.MAX_CWND, p.cwnd + 1.0)
-            else min(Wire.MAX_CWND, p.cwnd + 1.0 / p.cwnd)
+            p.ackedW++
+            if (o.sent > p.rack) p.rack = o.sent
+            grow(p, now)
         }
+    }
+
+    // ---------------- congestion control ----------------
+    /** Queueing delay above which a link counts as congested (allows for radio jitter). */
+    private fun hi(link: Link): Double =
+        max(0.030, 0.50 * (if (link.minRtt.isNaN()) 0.05 else link.minRtt)) + 2.0 * link.rttvar
+
+    private fun grow(p: PathState, now: Double) {
+        val link = p.link
+        val qd = link.qdelay()
+        val h = hi(link)
+        if (p.slow) {
+            if (qd > 0.5 * h) {
+                p.slow = false                       // leave slow start when the queue starts to fill
+            } else {
+                p.cwnd = min(Wire.MAX_CWND, p.cwnd + 1.0)
+                return
+            }
+        }
+        if (qd < h) {
+            p.cwnd = min(Wire.MAX_CWND, p.cwnd + 0.1)           // about +10% per RTT
+        } else if (now - p.lastCut > (if (link.srtt.isNaN()) 0.1 else link.srtt)) {
+            p.cwnd = max(4.0, p.cwnd * 0.85)                    // queue too long: back off
+            p.lastCut = now
+        }
+    }
+
+    private fun onLoss(p: PathState, n: Int, now: Double, timeout: Boolean) {
+        p.lostW += n
+        val link = p.link
+        if (now - p.lastCut < (if (link.srtt.isNaN()) 0.3 else link.srtt)) return   // once per RTT
+        if (timeout) {
+            p.cwnd = max(4.0, p.cwnd * 0.7)                     // silence: strong signal
+        } else if (link.qdelay() > 0.6 * hi(link)) {
+            p.cwnd = max(4.0, p.cwnd * 0.85)                    // loss while a queue is building
+        } else {
+            return                                              // radio loss: retransmit, keep the window
+        }
+        p.slow = false
+        p.lastCut = now
+    }
+
+    /** If more than ~10% of packets are lost, back off even without a queue signal. */
+    private fun windowCheck(p: PathState, now: Double) {
+        val w = max(if (p.link.srtt.isNaN()) 0.2 else p.link.srtt, 0.1)
+        if (now - p.wStart >= w) {
+            val total = p.ackedW + p.lostW
+            if (total >= 20 && p.lostW > 0.10 * total && now - p.lastCut > w) {
+                p.cwnd = max(4.0, p.cwnd * 0.7)
+                p.slow = false
+                p.lastCut = now
+            }
+            p.ackedW = 0
+            p.lostW = 0
+            p.wStart = now
+        }
+    }
+
+    /** RACK-style loss detection: lost if a packet sent LATER on the same link was already acked. */
+    private fun rackScan(p: PathState, now: Double) {
+        val mr = if (p.link.minRtt.isNaN()) 0.05 else p.link.minRtt
+        val limit = p.rack - max(0.005, mr * 0.125)
+        var lost = 0
+        while (true) {
+            val e = p.order.peekFirst() ?: break
+            val o = unacked[e.seq]
+            if (o == null || !p.inflight.contains(e.seq) || o.sent != e.t) {
+                p.order.pollFirst()                             // stale entry (acked / resent)
+                continue
+            }
+            if (e.t >= limit) break
+            p.order.pollFirst()
+            p.inflight.remove(e.seq)
+            o.paths.remove(p.link.idx)
+            if (o.paths.isEmpty() && !o.inRetx) {
+                o.inRetx = true
+                retx.add(e.seq)
+            }
+            lost++
+        }
+        if (lost > 0) onLoss(p, lost, now, false)
     }
 }
 
-class LinkStat(val name: String, val alive: Boolean, val hasPeer: Boolean, val bytesTx: Long, val bytesRx: Long, val rttMs: Double)
+class LinkStat(
+    val name: String, val alive: Boolean, val hasPeer: Boolean, val bytesTx: Long, val bytesRx: Long,
+    val rttMs: Double, val rxAgeSec: Double, val sendErrors: Long, val lastError: String?
+)
 
 /** Owns the links, demultiplexes packets to sessions, runs timers. */
 class Mux(
@@ -332,7 +442,12 @@ class Mux(
     }
 
     fun stats(): List<LinkStat> = links.map {
-        LinkStat(it.name, it.alive, it.hasPeer(), it.bytesTx, it.bytesRx, if (it.srtt.isNaN()) -1.0 else it.srtt * 1000)
+        LinkStat(
+            it.name, it.alive, it.hasPeer(), it.bytesTx, it.bytesRx,
+            if (it.srtt.isNaN()) -1.0 else it.srtt * 1000,
+            if (it.lastRx == 0.0) -1.0 else Wire.now() - it.lastRx,
+            it.sendErrors, it.lastError
+        )
     }
 
     /** Core thread: a new session id not in use. */

@@ -26,7 +26,7 @@ NONCE_LEN = 12
 OVERHEAD = NONCE_LEN + 16   # nonce + Poly1305 tag
 DATA, ACK, PING, PONG = 1, 2, 3, 4
 MAX_WINDOW = 2048       # max chunks buffered per session (backpressure limit)
-MAX_CWND = 512.0
+MAX_CWND = 2048.0
 DEAD_AFTER = 2.0        # seconds of silence before a link is declared dead
 PING_EVERY = 0.5
 TICK = 0.02
@@ -75,6 +75,8 @@ class Link:
         self.last_ping = 0.0
         self.srtt = None
         self.rttvar = 0.0
+        self.min_rtt = None             # windowed minimum RTT (~ propagation delay)
+        self.min_rtt_t = 0.0
         self.bytes_tx = 0
         self.bytes_rx = 0
 
@@ -91,7 +93,16 @@ class Link:
             self.transport.sendto(pkt, self.addr)
         self.bytes_tx += len(pkt)
 
-    def rtt_sample(self, r):
+    def qdelay(self):
+        """Estimated queueing delay on this link (smoothed RTT above the minimum)."""
+        if self.srtt is None or self.min_rtt is None:
+            return 0.0
+        return max(0.0, self.srtt - self.min_rtt)
+
+    def rtt_sample(self, r, now=None):
+        now = time.monotonic() if now is None else now
+        if self.min_rtt is None or r <= self.min_rtt or now - self.min_rtt_t > 10.0:
+            self.min_rtt, self.min_rtt_t = r, now
         if self.srtt is None:
             self.srtt, self.rttvar = r, r / 2
         else:
@@ -105,15 +116,26 @@ class Link:
 
 
 class PathState:
-    """Per-session, per-link congestion state (AIMD, like a mini TCP per link)."""
-    __slots__ = ("link", "cwnd", "ssthresh", "inflight", "last_cut")
+    """Per-session, per-link congestion state.
+
+    Delay-based window: grows while the link's queue is empty, backs off when the
+    queue builds. Isolated packet loss on an uncongested link (typical for radio
+    links) does NOT shrink the window; it is just retransmitted quickly (RACK).
+    """
+    __slots__ = ("link", "cwnd", "slow", "inflight", "last_cut", "order", "rack",
+                 "acked_w", "lost_w", "w_start")
 
     def __init__(self, link):
         self.link = link
         self.cwnd = 10.0
-        self.ssthresh = 1e9
+        self.slow = True                # slow start
         self.inflight = set()
         self.last_cut = 0.0
+        self.order = deque()            # (seq, sent_time) in send order on this link
+        self.rack = 0.0                 # send time of the newest packet acked on this link
+        self.acked_w = 0                # loss-ratio window counters
+        self.lost_w = 0
+        self.w_start = 0.0
 
 
 class Out:
@@ -224,6 +246,7 @@ class Session:
             for p in targets:
                 o.paths.add(p.link.idx)
                 p.inflight.add(o.seq)
+                p.order.append((o.seq, now))
                 p.link.send(pkt)
 
     def tick(self, now):
@@ -235,14 +258,13 @@ class Session:
                 for i in list(o.paths):
                     p = self.paths[i]
                     p.inflight.discard(seq)
-                    if now - p.last_cut > (p.link.srtt or 0.3):    # one cut per RTT
-                        p.ssthresh = max(2.0, p.cwnd / 2)
-                        p.cwnd = p.ssthresh
-                        p.last_cut = now
+                    self._on_loss(p, 1, now, True)
                 o.paths.clear()
                 if not o.in_retx:
                     o.in_retx = True
                     self.retx.append(seq)
+        for p in self.paths:
+            self._window_check(p, now)
         self.pump()
         self._update_space()
 
@@ -258,11 +280,16 @@ class Session:
                 o.in_retx = True
                 self.retx.append(seq)
         p.inflight.clear()
-        p.cwnd = 2.0
+        p.order.clear()
+        p.rack = 0.0
+        p.cwnd = 4.0
+        p.slow = True
         self.pump()
 
     def link_up(self, idx):
-        self.paths[idx].cwnd = 2.0
+        p = self.paths[idx]
+        p.cwnd = 4.0
+        p.slow = True
         self.pump()
 
     # ---------------- receiving ----------------
@@ -288,7 +315,7 @@ class Session:
         link = self.mux.links[idx]
         o = self.unacked.get(echo)
         if o is not None and o.retries == 0 and idx in o.paths:
-            link.rtt_sample(now - o.sent)       # Karn: only sample first transmissions
+            link.rtt_sample(now - o.sent, now)  # Karn: only sample first transmissions
         cum = min(cum, self.next_seq)
         newly = list(range(self.base, cum)) if cum > self.base else []
         self.base = max(self.base, cum)
@@ -297,21 +324,95 @@ class Session:
             newly.extend(struct.unpack("!%dI" % n, payload[:n * 4]))
         newly.append(echo)
         for seq in newly:
-            self._ack_one(seq)
+            self._ack_one(seq, now)
+        for p in self.paths:
+            if p.order:
+                self._rack_scan(p, now)
         self.pump()
         self._update_space()
 
-    def _ack_one(self, seq):
+    def _ack_one(self, seq, now):
         o = self.unacked.pop(seq, None)
         if o is None:
             return
         for i in o.paths:
             p = self.paths[i]
             p.inflight.discard(seq)
-            if p.cwnd < p.ssthresh:
-                p.cwnd = min(MAX_CWND, p.cwnd + 1.0)          # slow start
+            p.acked_w += 1
+            if o.sent > p.rack:
+                p.rack = o.sent
+            self._grow(p, now)
+
+    # ---------------- congestion control ----------------
+    def _hi(self, link):
+        """Queueing delay above which the link counts as congested (allows for radio jitter)."""
+        return max(0.030, 0.50 * (link.min_rtt or 0.05)) + 2.0 * link.rttvar
+
+    def _grow(self, p, now):
+        link = p.link
+        qd = link.qdelay()
+        hi = self._hi(link)
+        if p.slow:
+            if qd > 0.5 * hi:
+                p.slow = False              # leave slow start when the queue starts to fill
             else:
-                p.cwnd = min(MAX_CWND, p.cwnd + 1.0 / p.cwnd)  # congestion avoidance
+                p.cwnd = min(MAX_CWND, p.cwnd + 1.0)
+                return
+        if qd < hi:
+            p.cwnd = min(MAX_CWND, p.cwnd + 0.1)        # about +10% per RTT
+        elif now - p.last_cut > (link.srtt or 0.1):
+            p.cwnd = max(4.0, p.cwnd * 0.85)            # queue too long: back off
+            p.last_cut = now
+
+    def _on_loss(self, p, n, now, timeout):
+        p.lost_w += n
+        link = p.link
+        if now - p.last_cut < (link.srtt or 0.3):       # at most one reaction per RTT
+            return
+        if timeout:                                     # silence: strong signal
+            p.cwnd = max(4.0, p.cwnd * 0.7)
+        elif link.qdelay() > 0.6 * self._hi(link):      # loss while a queue is building
+            p.cwnd = max(4.0, p.cwnd * 0.85)
+        else:
+            return                                      # radio loss: retransmit, keep the window
+        p.slow = False
+        p.last_cut = now
+
+    def _window_check(self, p, now):
+        """If more than ~10% of packets are being lost, back off even without a queue signal."""
+        w = max(p.link.srtt or 0.2, 0.1)
+        if now - p.w_start >= w:
+            total = p.acked_w + p.lost_w
+            if total >= 20 and p.lost_w > 0.10 * total and now - p.last_cut > w:
+                p.cwnd = max(4.0, p.cwnd * 0.7)
+                p.slow = False
+                p.last_cut = now
+            p.acked_w = p.lost_w = 0
+            p.w_start = now
+
+    def _rack_scan(self, p, now):
+        """RACK-style loss detection: a packet is lost if a packet sent LATER on the same
+        link was already acked (plus a small reordering allowance)."""
+        reo = max(0.005, (p.link.min_rtt or 0.05) * 0.125)
+        limit = p.rack - reo
+        lost = 0
+        while p.order:
+            seq, sent = p.order[0]
+            o = self.unacked.get(seq)
+            if o is None or seq not in p.inflight or o.sent != sent:
+                p.order.popleft()                       # stale entry (acked / resent)
+                continue
+            if sent >= limit:
+                break
+            p.order.popleft()
+            p.inflight.discard(seq)
+            o.paths.discard(p.link.idx)
+            if not o.paths and not o.in_retx:
+                o.in_retx = True
+                self.retx.append(seq)
+            lost += 1
+        if lost:
+            self._on_loss(p, lost, now, False)
 
 
 class Mux:
@@ -406,6 +507,10 @@ class Mux:
                 parts.append("%s %s up %5.0f KB/s down %5.0f KB/s rtt %s" % (
                     "\U0001F7E2" if l.alive else "\U0001F534", l.name,
                     (l.bytes_tx - tx0) / every / 1024, (l.bytes_rx - rx0) / every / 1024, rtt))
+            s0 = next(iter(self.sessions.values()), None)
+            if s0 is not None:
+                parts.append("cwnd/inflight " + " ".join("%.0f/%d" % (q.cwnd, len(q.inflight)) for q in s0.paths)
+                             + " retxq %d unacked %d" % (len(s0.retx), len(s0.unacked)))
             print(" | ".join(parts), flush=True)
 
 
