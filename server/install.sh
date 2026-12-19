@@ -37,13 +37,27 @@ else
   echo "Unsupported system: need apt, dnf or yum."; exit 1
 fi
 
+echo "==> Checking Python version"
+PY=python3
+if ! $PY -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+  echo "System Python is too old, installing a newer one"
+  if command -v dnf >/dev/null 2>&1; then
+    dnf install -y python3.11 python3.11-pip || dnf install -y python3.9 python3.9-pip
+    for c in python3.11 python3.9; do command -v $c >/dev/null 2>&1 && { PY=$c; break; }; done
+  fi
+  if ! $PY -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+    echo "Could not get Python 3.8+. Tell me the output of: cat /etc/os-release"; exit 1
+  fi
+fi
+echo "Using $($PY --version)"
+
 echo "==> Downloading BondTunnel server"
 mkdir -p "$DIR"
 curl -fsSL "$RAW/bond.py"   -o "$DIR/bond.py"
 curl -fsSL "$RAW/server.py" -o "$DIR/server.py"
 
 echo "==> Creating Python environment (takes a minute)"
-python3 -m venv "$DIR/venv"
+$PY -m venv "$DIR/venv"
 "$DIR/venv/bin/pip" install --quiet --upgrade pip
 "$DIR/venv/bin/pip" install --quiet cryptography
 
