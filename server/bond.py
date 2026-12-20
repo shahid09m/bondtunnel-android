@@ -32,6 +32,7 @@ PING_EVERY = 0.5
 TICK = 0.02
 MAX_SACK = 64
 IDLE_TIMEOUT = 120.0
+STALL_TIMEOUT = 25.0     # links alive but the peer acks nothing: stale session, drop it
 
 
 def derive_key(passphrase):
@@ -79,6 +80,11 @@ class Link:
         self.min_rtt_t = 0.0
         self.bytes_tx = 0
         self.bytes_rx = 0
+        self.n_sent = 0         # diagnostics (cumulative): DATA packets sent
+        self.n_retx = 0         #   ... of which retransmissions
+        self.n_timeout = 0      # retransmission timer expiries
+        self.n_rack = 0         # packets declared lost by RACK
+        self.n_cut = 0          # congestion-window reductions
 
     def has_peer(self):
         return self.transport is not None and (self.connected or self.addr is not None)
@@ -173,6 +179,7 @@ class Session:
         self.space_evt = asyncio.Event()
         self.space_evt.set()
         self.last_activity = time.monotonic()
+        self.last_progress = self.last_activity   # last time the peer acked something
         mux.sessions[sid] = self
 
     # ---------------- public API ----------------
@@ -244,6 +251,9 @@ class Session:
             o.sent = now
             pkt = HDR.pack(DATA, self.sid, o.seq, 0) + o.data
             for p in targets:
+                p.link.n_sent += 1
+                if o.retries:
+                    p.link.n_retx += 1
                 o.paths.add(p.link.idx)
                 p.inflight.add(o.seq)
                 p.order.append((o.seq, now))
@@ -258,7 +268,10 @@ class Session:
                 for i in list(o.paths):
                     p = self.paths[i]
                     p.inflight.discard(seq)
-                    self._on_loss(p, 1, now, True)
+                    p.link.n_timeout += 1
+                    # If a packet sent LATER on this link was already acked, the link is
+                    # clearly alive and this is only a late ACK: do not treat it as silence.
+                    self._on_loss(p, 1, now, p.rack < o.sent)
                 o.paths.clear()
                 if not o.in_retx:
                     o.in_retx = True
@@ -316,6 +329,7 @@ class Session:
         o = self.unacked.get(echo)
         if o is not None and o.retries == 0 and idx in o.paths:
             link.rtt_sample(now - o.sent, now)  # Karn: only sample first transmissions
+        self.last_progress = now
         cum = min(cum, self.next_seq)
         newly = list(range(self.base, cum)) if cum > self.base else []
         self.base = max(self.base, cum)
@@ -363,6 +377,7 @@ class Session:
         elif now - p.last_cut > (link.srtt or 0.1):
             p.cwnd = max(4.0, p.cwnd * 0.85)            # queue too long: back off
             p.last_cut = now
+            link.n_cut += 1
 
     def _on_loss(self, p, n, now, timeout):
         p.lost_w += n
@@ -377,6 +392,7 @@ class Session:
             return                                      # radio loss: retransmit, keep the window
         p.slow = False
         p.last_cut = now
+        link.n_cut += 1
 
     def _window_check(self, p, now):
         """If more than ~10% of packets are being lost, back off even without a queue signal."""
@@ -387,6 +403,7 @@ class Session:
                 p.cwnd = max(4.0, p.cwnd * 0.7)
                 p.slow = False
                 p.last_cut = now
+                p.link.n_cut += 1
             p.acked_w = p.lost_w = 0
             p.w_start = now
 
@@ -412,6 +429,7 @@ class Session:
                 self.retx.append(seq)
             lost += 1
         if lost:
+            p.link.n_rack += lost
             self._on_loss(p, lost, now, False)
 
 
@@ -488,9 +506,13 @@ class Mux:
                     l.alive = False
                     for s in list(self.sessions.values()):
                         s.link_down(l.idx)
+            any_alive = any(l.alive and l.has_peer() for l in self.links)
             for s in list(self.sessions.values()):
                 s.tick(now)
-                if s.finished() or now - s.last_activity > IDLE_TIMEOUT:
+                if not s.unacked or not any_alive:
+                    s.last_progress = now          # nothing to ack, or peer unreachable
+                stalled = now - s.last_progress > STALL_TIMEOUT
+                if s.finished() or stalled or now - s.last_activity > IDLE_TIMEOUT:
                     self._close(s, now)
             if self.closed:
                 self.closed = {k: v for k, v in self.closed.items() if v > now}
@@ -504,12 +526,14 @@ class Mux:
                 tx0, rx0 = last[i]
                 last[i] = (l.bytes_tx, l.bytes_rx)
                 rtt = "  ?  " if l.srtt is None else "%4.0fms" % (l.srtt * 1000)
-                parts.append("%s %s up %5.0f KB/s down %5.0f KB/s rtt %s" % (
+                parts.append("%s %s up %5.0f KB/s down %5.0f KB/s rtt %s min %s [sent %d retx %d to %d rack %d cut %d]" % (
                     "\U0001F7E2" if l.alive else "\U0001F534", l.name,
-                    (l.bytes_tx - tx0) / every / 1024, (l.bytes_rx - rx0) / every / 1024, rtt))
-            s0 = next(iter(self.sessions.values()), None)
+                    (l.bytes_tx - tx0) / every / 1024, (l.bytes_rx - rx0) / every / 1024, rtt,
+                    "?" if l.min_rtt is None else "%.0fms" % (l.min_rtt * 1000),
+                    l.n_sent, l.n_retx, l.n_timeout, l.n_rack, l.n_cut))
+            s0 = max(self.sessions.values(), key=lambda x: len(x.unacked), default=None)
             if s0 is not None:
-                parts.append("cwnd/inflight " + " ".join("%.0f/%d" % (q.cwnd, len(q.inflight)) for q in s0.paths)
+                parts.append("sessions %d | busiest cwnd/inflight " % len(self.sessions) + " ".join("%.0f/%d" % (q.cwnd, len(q.inflight)) for q in s0.paths)
                              + " retxq %d unacked %d" % (len(s0.retx), len(s0.unacked)))
             print(" | ".join(parts), flush=True)
 
