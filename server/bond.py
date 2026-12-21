@@ -412,7 +412,8 @@ class Session:
         w = max(p.link.srtt or 0.2, 0.1)
         if now - p.w_start >= w:
             total = p.acked_w + p.lost_w
-            if total >= 20 and p.lost_w > 0.10 * total and now - p.last_cut > w:
+            congested = p.link.qdelay() > 0.3 * self._hi(p.link) or p.lost_w > 0.5 * total
+            if total >= 20 and p.lost_w > 0.10 * total and congested and now - p.last_cut > w:
                 p.cwnd = max(4.0, p.cwnd * 0.7)
                 p.slow = False
                 p.last_cut = now
