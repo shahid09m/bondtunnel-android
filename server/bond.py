@@ -85,6 +85,9 @@ class Link:
         self.n_timeout = 0      # retransmission timer expiries
         self.n_rack = 0         # packets declared lost by RACK
         self.n_cut = 0          # congestion-window reductions
+        self.n_spur = 0         # losses that turned out spurious (packet had arrived, just late)
+        self.reo_extra = 0.0    # adaptive reordering allowance added to the RACK window
+        self.last_spur = 0.0
 
     def has_peer(self):
         return self.transport is not None and (self.connected or self.addr is not None)
@@ -145,7 +148,7 @@ class PathState:
 
 
 class Out:
-    __slots__ = ("seq", "data", "sent", "retries", "paths", "in_retx")
+    __slots__ = ("seq", "data", "sent", "retries", "paths", "in_retx", "lost")
 
     def __init__(self, seq, data):
         self.seq = seq
@@ -154,6 +157,7 @@ class Out:
         self.retries = 0
         self.paths = set()      # link indexes this chunk is currently in flight on
         self.in_retx = False
+        self.lost = False       # declared lost at least once (RACK or timer)
 
 
 class Session:
@@ -273,6 +277,7 @@ class Session:
                     # clearly alive and this is only a late ACK: do not treat it as silence.
                     self._on_loss(p, 1, now, p.rack < o.sent)
                 o.paths.clear()
+                o.lost = True
                 if not o.in_retx:
                     o.in_retx = True
                     self.retx.append(seq)
@@ -327,6 +332,14 @@ class Session:
     def _on_ack(self, idx, echo, cum, payload, now):
         link = self.mux.links[idx]
         o = self.unacked.get(echo)
+        if o is not None and o.lost and (idx not in o.paths
+                                         or now - o.sent < 0.7 * (link.min_rtt or 0.05)):
+            # We called this packet lost, yet an ACK arrived too soon to belong to the
+            # retransmission: the original made it, only late. Widen the reordering allowance.
+            link.n_spur += 1
+            link.last_spur = now
+            link.reo_extra = min(link.reo_extra + 0.25 * (link.min_rtt or 0.05),
+                                 link.srtt or 0.2)
         if o is not None and o.retries == 0 and idx in o.paths:
             link.rtt_sample(now - o.sent, now)  # Karn: only sample first transmissions
         self.last_progress = now
@@ -410,7 +423,7 @@ class Session:
     def _rack_scan(self, p, now):
         """RACK-style loss detection: a packet is lost if a packet sent LATER on the same
         link was already acked (plus a small reordering allowance)."""
-        reo = max(0.005, (p.link.min_rtt or 0.05) * 0.125)
+        reo = max(0.005, (p.link.min_rtt or 0.05) * 0.125) + p.link.reo_extra
         limit = p.rack - reo
         lost = 0
         while p.order:
@@ -424,6 +437,7 @@ class Session:
             p.order.popleft()
             p.inflight.discard(seq)
             o.paths.discard(p.link.idx)
+            o.lost = True
             if not o.paths and not o.in_retx:
                 o.in_retx = True
                 self.retx.append(seq)
@@ -506,6 +520,10 @@ class Mux:
                     l.alive = False
                     for s in list(self.sessions.values()):
                         s.link_down(l.idx)
+            for l in self.links:
+                if l.reo_extra and now - l.last_spur > 5.0:
+                    l.reo_extra = 0.0 if l.reo_extra < 0.004 else l.reo_extra * 0.5
+                    l.last_spur = now - 2.5          # halve again after ~2.5 s
             any_alive = any(l.alive and l.has_peer() for l in self.links)
             for s in list(self.sessions.values()):
                 s.tick(now)
@@ -526,11 +544,11 @@ class Mux:
                 tx0, rx0 = last[i]
                 last[i] = (l.bytes_tx, l.bytes_rx)
                 rtt = "  ?  " if l.srtt is None else "%4.0fms" % (l.srtt * 1000)
-                parts.append("%s %s up %5.0f KB/s down %5.0f KB/s rtt %s min %s [sent %d retx %d to %d rack %d cut %d]" % (
+                parts.append("%s %s up %5.0f KB/s down %5.0f KB/s rtt %s min %s [sent %d retx %d to %d rack %d cut %d spur %d reo %.0fms]" % (
                     "\U0001F7E2" if l.alive else "\U0001F534", l.name,
                     (l.bytes_tx - tx0) / every / 1024, (l.bytes_rx - rx0) / every / 1024, rtt,
                     "?" if l.min_rtt is None else "%.0fms" % (l.min_rtt * 1000),
-                    l.n_sent, l.n_retx, l.n_timeout, l.n_rack, l.n_cut))
+                    l.n_sent, l.n_retx, l.n_timeout, l.n_rack, l.n_cut, l.n_spur, l.reo_extra * 1000))
             s0 = max(self.sessions.values(), key=lambda x: len(x.unacked), default=None)
             if s0 is not None:
                 parts.append("sessions %d | busiest cwnd/inflight " % len(self.sessions) + " ".join("%.0f/%d" % (q.cwnd, len(q.inflight)) for q in s0.paths)
