@@ -132,7 +132,7 @@ class PathState:
     links) does NOT shrink the window; it is just retransmitted quickly (RACK).
     """
     __slots__ = ("link", "cwnd", "slow", "inflight", "last_cut", "order", "rack",
-                 "acked_w", "lost_w", "w_start")
+                 "acked_w", "lost_w", "w_start", "w_last")
 
     def __init__(self, link):
         self.link = link
@@ -145,6 +145,7 @@ class PathState:
         self.acked_w = 0                # loss-ratio window counters
         self.lost_w = 0
         self.w_start = 0.0
+        self.w_last = 0.0               # window before a non-congestion cut: regrow fast up to it
 
 
 class Out:
@@ -387,7 +388,11 @@ class Session:
                 p.cwnd = min(MAX_CWND, p.cwnd + 1.0)
                 return
         if qd < hi:
-            p.cwnd = min(MAX_CWND, p.cwnd + 0.1)        # about +10% per RTT
+            if p.cwnd < p.w_last:
+                p.cwnd = min(MAX_CWND, p.cwnd + 1.0)    # recover quickly after a stall/timeout cut
+            else:
+                p.w_last = 0.0
+                p.cwnd = min(MAX_CWND, p.cwnd + 0.1)    # about +10% per RTT
         elif now - p.last_cut > (link.srtt or 0.1):
             p.cwnd = max(4.0, p.cwnd * 0.85)            # queue too long: back off
             p.last_cut = now
@@ -399,6 +404,7 @@ class Session:
         if now - p.last_cut < (link.srtt or 0.3):       # at most one reaction per RTT
             return
         if timeout:                                     # silence: strong signal
+            p.w_last = max(p.w_last, p.cwnd)            # remember where we were
             p.cwnd = max(4.0, p.cwnd * 0.7)
         elif link.qdelay() > 0.6 * self._hi(link):      # loss while a queue is building
             p.cwnd = max(4.0, p.cwnd * 0.85)
