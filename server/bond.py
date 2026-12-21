@@ -372,8 +372,9 @@ class Session:
 
     # ---------------- congestion control ----------------
     def _hi(self, link):
-        """Queueing delay above which the link counts as congested (allows for radio jitter)."""
-        return max(0.030, 0.50 * (link.min_rtt or 0.05)) + 2.0 * link.rttvar
+        """Queueing delay above which the link counts as congested. Generous on purpose: cellular
+        links swing their RTT by 2x from radio scheduling alone, which is not a queue."""
+        return max(0.080, 1.5 * (link.min_rtt or 0.05)) + 4.0 * link.rttvar
 
     def _grow(self, p, now):
         link = p.link
